@@ -6,6 +6,9 @@
 #
 # Environment Variables:
 #   NYX_MEM_MB: Sets the memory allocation for the Nyx VM in MB (default: 2048).
+#   NYX_GUEST_ENV: Shell lines run in the guest before the workload's init.sh,
+#     such as 'export SMITE_STATE_FEEDBACK=1', so one image serves several
+#     sharedirs.
 #
 # Example:
 #   NYX_MEM_MB=4096 ./scripts/setup-nyx.sh /tmp/smite-lnd-nyx smite-lnd ~/AFLplusplus
@@ -114,6 +117,9 @@ mount --rbind /dev rootfs/dev/
 echo '127.0.0.1 localhost' > rootfs/etc/hosts
 echo '::1 localhost' >> rootfs/etc/hosts
 echo '# No nameserver configured' > rootfs/etc/resolv.conf
+EOF
+printf '%s\n' "${NYX_GUEST_ENV:-}" >> "$SHAREDIR/fuzz_no_pt.sh"
+cat >> "$SHAREDIR/fuzz_no_pt.sh" << 'EOF'
 chroot /tmp/rootfs /init.sh
 cat rootfs/init.log | ./hcat
 ./habort "$(tail rootfs/init.log)"
