@@ -2,7 +2,9 @@
 //! and execute it against the target over an established encrypted connection.
 
 use std::marker::PhantomData;
+use std::time::Instant;
 
+use bitcoin::hashes::{Hash, sha256};
 use smite::bitcoin::BitcoinCli;
 use smite::noise::NoiseConnection;
 use smite::scenarios::{Scenario, ScenarioError, ScenarioResult};
@@ -10,7 +12,7 @@ use smite::violation::Violation;
 use smite_ir::Program;
 
 use super::{PingOutcome, SnapshotSetup, is_known_parked_error, ping_pong_checked};
-use crate::executor::{ExecuteError, Executor};
+use crate::executor::{ExecuteError, Executor, state_trace};
 use crate::targets::Target;
 
 /// Scenario that executes IR programs against a target over an encrypted
@@ -37,7 +39,10 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
         let target = T::start(T::Config::default())?;
         let (conn, context) = S::setup(&target)?;
         let bitcoin_cli = target.bitcoin_cli().clone();
-        let executor = Executor::new(conn, bitcoin_cli, target.rpc(), context);
+        let mut executor = Executor::new(conn, bitcoin_cli, target.rpc(), context);
+        if std::env::var_os("SMITE_STATE_TRACE").is_some() {
+            executor.enable_state_trace();
+        }
         Ok(Self {
             executor,
             target,
@@ -46,7 +51,7 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
     }
 
     fn run(&mut self, input: &[u8]) -> ScenarioResult {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
 
         let program = match postcard::from_bytes::<Program>(input) {
             Ok(p) => p,
@@ -60,11 +65,33 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
             input.len(),
         );
 
+        let executed = self.executor.execute(&program, start);
+        let (result, check) = self.check(&executed, start);
+
+        if let Some(trace) = self.executor.take_state_trace() {
+            let input_hash = sha256::Hash::hash(input).to_string();
+            let outcome = format!("{},{check}", state_trace::outcome(&executed));
+            state_trace::emit(&trace.render(&input_hash[..16], &outcome));
+        }
+
+        result
+    }
+}
+
+impl<T: Target, S: SnapshotSetup<T>> IrScenario<T, S> {
+    /// Classifies how the program ended, then checks that the target still
+    /// responds and is alive. Returns the scenario result and how the check
+    /// went: `pong`, `parked`, `closed`, `hung`, `crashed`, or `-` if skipped.
+    fn check(
+        &mut self,
+        executed: &Result<(), ExecuteError>,
+        start: Instant,
+    ) -> (ScenarioResult, &'static str) {
         // Set when the target has sent an error after which it is known to not
         // service this connection any further. See `is_known_parked_error`.
         let mut parked = false;
 
-        match self.executor.execute(&program, start) {
+        match executed {
             Ok(()) => {
                 log::debug!("[{:?}] Program executed successfully", start.elapsed());
             }
@@ -82,7 +109,7 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
             }
             Err(ExecuteError::PeerError(e)) => {
                 // Normal protocol behavior: the target rejected our input.
-                parked = is_known_parked_error(&e);
+                parked = is_known_parked_error(e);
                 log::debug!(
                     "[{:?}] peer error (parked: {parked}): {}",
                     start.elapsed(),
@@ -92,7 +119,7 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
             Err(ExecuteError::Decode(e)) => {
                 // Either our decoder is incomplete or the target sent something
                 // the spec doesn't allow.
-                return ScenarioResult::Fail(format!("decode error: {e}"));
+                return (ScenarioResult::Fail(format!("decode error: {e}")), "-");
             }
             Err(ExecuteError::InsufficientFunds(e)) => {
                 // The mutator generated a funding amount/feerate combination
@@ -108,7 +135,7 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
                     );
                 } else {
                     // The target broke a protocol invariant.
-                    return ScenarioResult::Fail(violation);
+                    return (ScenarioResult::Fail(violation), "-");
                 }
             }
         }
@@ -117,33 +144,40 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
         // processing of all previous messages. Timeouts here signal a hang,
         // unless we know the connection has been parked by the target, in which
         // case we continue without requiring a pong.
-        if parked {
+        let check = if parked {
             log::info!(
                 "[{:?}] connection parked by target, skipping ping-pong",
                 start.elapsed()
             );
+            "parked"
         } else {
             match ping_pong_checked(self.executor.conn_mut()) {
                 Ok(PingOutcome::Pong) => {
                     log::debug!("[{:?}] Target responded with pong", start.elapsed());
+                    "pong"
                 }
                 Ok(PingOutcome::ParkedConnection(msg)) => {
                     log::info!("[{:?}] connection parked by target: {msg}", start.elapsed());
+                    "parked"
                 }
                 Err(e) => {
                     log::debug!("[{:?}] ping_pong: {e}", start.elapsed());
                     if e.is_timeout() {
-                        return ScenarioResult::Fail(Violation::Hung.to_string());
+                        return (ScenarioResult::Fail(Violation::Hung.to_string()), "hung");
                     }
+                    "closed"
                 }
             }
-        }
+        };
 
         if let Err(e) = self.target.check_alive() {
             log::debug!("[{:?}] check_alive: {e}", start.elapsed());
-            return ScenarioResult::Fail(Violation::Crashed.to_string());
+            return (
+                ScenarioResult::Fail(Violation::Crashed.to_string()),
+                "crashed",
+            );
         }
 
-        ScenarioResult::Ok
+        (ScenarioResult::Ok, check)
     }
 }

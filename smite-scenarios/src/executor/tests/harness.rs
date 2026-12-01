@@ -179,6 +179,24 @@ impl Fixture {
         self
     }
 
+    /// Records the abstract protocol state after each step.
+    pub fn with_state_trace(mut self) -> Self {
+        self.executor.enable_state_trace();
+        self
+    }
+
+    /// Takes the state trace, if enabled.
+    pub fn take_state_trace(&mut self) -> Option<state_trace::StateTrace> {
+        self.executor.take_state_trace()
+    }
+
+    /// Takes the state trace and returns its `<op>=<state>` steps, reassembled
+    /// from the rendered lines.
+    pub fn take_trace_steps(&mut self) -> Vec<String> {
+        let trace = self.take_state_trace().expect("state trace enabled");
+        trace_steps(&trace.render("0011223344556677", "ok,pong"))
+    }
+
     /// Queues `msg` as the peer's next reply.
     pub fn queue(mut self, msg: &Message) -> Self {
         self.executor.conn.recv_queue.push_back(msg.encode());
@@ -262,6 +280,23 @@ impl Fixture {
 }
 
 // -- Helpers --
+
+/// Reassembles the steps of rendered state trace `lines`, checking each line's
+/// header and chunk index.
+pub fn trace_steps(lines: &[String]) -> Vec<String> {
+    let mut payload = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let fields: Vec<&str> = line.splitn(6, ' ').collect();
+        assert_eq!(fields[..2], ["smite-state", "v1"]);
+        assert_eq!(fields[3], format!("{}/{}", i + 1, lines.len()));
+        payload.push_str(fields[5]);
+    }
+    payload
+        .split(' ')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
 
 /// The `temporary_channel_id` of the sample negotiation.
 pub const TEMPORARY_CHANNEL_ID: TemporaryChannelId = TemporaryChannelId::new([0xbb; 32]);

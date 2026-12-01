@@ -2082,3 +2082,168 @@ fn extract_tlvs_absent() {
         Variable::Features(vec![])
     );
 }
+
+// -- State trace tests --
+
+/// Returns `steps` as owned strings, for comparing against a trace.
+fn steps(steps: &[&str]) -> Vec<String> {
+    steps.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn state_trace_disabled_by_default() {
+    let mut fx = Fixture::new();
+    fx.run(&send_open_channel_program(&announced_open_channel()));
+    assert!(fx.take_state_trace().is_none());
+}
+
+// Each step of the funding flow moves the channel through its phases, and only
+// steps that may change the protocol state are recorded.
+#[test]
+fn state_trace_funding_flow() {
+    let (fx, _) = recv_channel_ready_fixture();
+    let mut fx = fx.with_state_trace();
+    fx.run(&recv_channel_ready_program(6));
+
+    assert_eq!(
+        fx.take_trace_steps(),
+        steps(&["oc=o", "AC=a", "bt=a", "fc=f", "FS=s", "mb=sm", "CR=srm"])
+    );
+}
+
+// HTLCs we add count on a tracked channel, while ones on an unknown channel
+// leave the state unchanged.
+#[test]
+fn state_trace_counts_htlcs() {
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    send_update_add_htlc(&mut b, funded.channel_id, &sample_update_add_htlc());
+    send_update_add_htlc(&mut b, funded.channel_id, &sample_update_add_htlc());
+    let unknown = b.append(Operation::LoadChannelId([0x7a; 32]), &[]);
+    send_update_add_htlc(&mut b, unknown, &sample_update_add_htlc());
+
+    let mut fx = recv_funding_signed_fixture().with_state_trace();
+    fx.run(&b.build());
+
+    let trace = fx.take_trace_steps();
+    assert_eq!(
+        trace[trace.len() - 3..],
+        steps(&["add=sh1", "add=sh2", "add=sh2"])
+    );
+}
+
+#[test]
+fn state_trace_marks_shutdown() {
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    let script = b.append(
+        Operation::LoadShutdownScript(ShutdownScriptVariant::P2wpkh([0xab; 20])),
+        &[],
+    );
+    let unknown = b.append(Operation::LoadChannelId([0x7a; 32]), &[]);
+    b.append(Operation::SendShutdown, &[unknown, script]);
+    b.append(Operation::SendShutdown, &[funded.channel_id, script]);
+
+    let mut fx = recv_funding_signed_fixture().with_state_trace();
+    fx.run(&b.build());
+
+    let trace = fx.take_trace_steps();
+    assert_eq!(trace[trace.len() - 2..], steps(&["sd=s", "sd=sd"]));
+}
+
+// A failed operation records no step, so the trace ends at the last one that
+// succeeded, and the outcome names the error.
+#[test]
+fn state_trace_stops_at_failed_operation() {
+    let mut fx = Fixture::new().with_state_trace();
+    let err = fx.run_err(&negotiate_channel_program(&announced_open_channel()));
+
+    assert_eq!(fx.take_trace_steps(), steps(&["oc=o"]));
+    assert_eq!(state_trace::outcome(&Err(err)), "conn");
+}
+
+// A state reached without a recorded step, as when an operation fails after
+// changing it, ends the trace as an `end` step.
+#[test]
+fn state_trace_finish_records_changed_state() {
+    let mut negotiations = HashMap::new();
+    let channel_states = HashMap::new();
+    let mined_txids = HashSet::new();
+    let mut trace = state_trace::StateTrace::default();
+    trace.finish(&StateView {
+        channel_states: &channel_states,
+        negotiations: &negotiations,
+        mined_txids: &mined_txids,
+    });
+    assert_eq!(
+        trace_steps(&trace.render("00", "ok,pong")),
+        Vec::<String>::new()
+    );
+
+    negotiations.insert(
+        TEMPORARY_CHANNEL_ID,
+        PendingChannel {
+            open_channel: announced_open_channel().message,
+            accept_channel: None,
+            funding_built: false,
+        },
+    );
+    trace.finish(&StateView {
+        channel_states: &channel_states,
+        negotiations: &negotiations,
+        mined_txids: &mined_txids,
+    });
+    assert_eq!(
+        trace_steps(&trace.render("00", "ok,pong")),
+        steps(&["end=o"])
+    );
+}
+
+// A trace too long for one hprintf splits into numbered lines that each fit
+// and reassemble to the original steps.
+#[test]
+fn state_trace_render_splits_long_traces() {
+    let negotiations: HashMap<_, _> = (0..=255u8)
+        .map(|i| {
+            let id = TemporaryChannelId::new([i; 32]);
+            let mut open_channel = announced_open_channel().message;
+            open_channel.temporary_channel_id = id;
+            let pending = PendingChannel {
+                open_channel,
+                accept_channel: None,
+                funding_built: false,
+            };
+            (id, pending)
+        })
+        .collect();
+    let channel_states = HashMap::new();
+    let mined_txids = HashSet::new();
+    let view = StateView {
+        channel_states: &channel_states,
+        negotiations: &negotiations,
+        mined_txids: &mined_txids,
+    };
+    let mut trace = state_trace::StateTrace::default();
+    for _ in 0..10 {
+        trace.record("oc".to_string(), &view);
+    }
+
+    let lines = trace.render("0011223344556677", "ok,pong");
+    assert!(lines.len() > 1);
+    assert!(lines.iter().all(|line| line.len() <= 2048));
+    let state = vec!["o"; 256].join(",");
+    assert_eq!(trace_steps(&lines), vec![format!("oc={state}"); 10]);
+}
+
+#[test]
+fn state_trace_outcome_names_error() {
+    assert_eq!(state_trace::outcome(&Ok(())), "ok");
+    let timeout =
+        ExecuteError::Connection(ConnectionError::Io(std::io::ErrorKind::TimedOut.into()));
+    assert_eq!(state_trace::outcome(&Err(timeout)), "timeout");
+    let unexpected = ExecuteError::UnexpectedMessage {
+        expected: MessageType::ACCEPT_CHANNEL,
+        got: MessageType::ERROR,
+    };
+    assert_eq!(state_trace::outcome(&Err(unexpected)), "unexpected-17");
+}

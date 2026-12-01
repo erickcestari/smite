@@ -29,8 +29,11 @@ use smite::violation::Violation;
 use super::targets::TargetRpc;
 use smite_ir::operation::AcceptChannelField;
 use smite_ir::{Operation, Program, Variable, VariableType};
+use state_trace::{StateTrace, StateView};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+pub mod state_trace;
 
 /// The timeout used when receiving messages from the target. We will wait this
 /// long to receive an expected message before aborting program execution.
@@ -274,6 +277,8 @@ pub struct Executor<C, B, R> {
     unmined_txids: HashSet<Txid>,
     /// Transactions broadcast and since mined.
     mined_txids: HashSet<Txid>,
+    /// Abstract protocol state after each step, if enabled.
+    state_trace: Option<StateTrace>,
 }
 
 impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
@@ -301,7 +306,25 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             private_mempool: Vec::new(),
             unmined_txids: HashSet::new(),
             mined_txids: HashSet::new(),
+            state_trace: None,
         }
+    }
+
+    /// Records the abstract protocol state after each step of later executions.
+    pub fn enable_state_trace(&mut self) {
+        self.state_trace = Some(StateTrace::default());
+    }
+
+    /// Takes the state trace of the executions since the last call, if
+    /// enabled, ending it with the current state.
+    pub fn take_state_trace(&mut self) -> Option<StateTrace> {
+        let trace = self.state_trace.as_mut()?;
+        trace.finish(&StateView {
+            channel_states: &self.channel_states,
+            negotiations: &self.negotiations,
+            mined_txids: &self.mined_txids,
+        });
+        Some(std::mem::take(trace))
     }
 
     /// Returns a mutable reference to the underlying connection.
@@ -543,6 +566,9 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
 
                 Operation::SendShutdown => {
                     let sd = build_shutdown(&variables, &instr.inputs);
+                    if let Some(trace) = self.state_trace.as_mut() {
+                        trace.on_shutdown(sd.channel_id);
+                    }
                     let encoded = Message::Shutdown(sd).encode();
                     log::debug!(
                         "[{:?}] SendShutdown: {} bytes",
@@ -664,6 +690,19 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             };
 
             variables.push(result);
+
+            if let Some(trace) = self.state_trace.as_mut()
+                && let Some(op) = step_label(&instr.operation, &variables, &instr.inputs)
+            {
+                trace.record(
+                    op,
+                    &StateView {
+                        channel_states: &self.channel_states,
+                        negotiations: &self.negotiations,
+                        mined_txids: &self.mined_txids,
+                    },
+                );
+            }
         }
 
         Ok(())
@@ -831,6 +870,63 @@ fn consume_affine(variables: &mut [Option<Variable>], index: usize, expected: Va
         type_mismatch(index, expected, actual);
     }
     variables[index] = None;
+}
+
+/// Names an operation that may change the protocol state in the state trace,
+/// or returns `None` for one that cannot.
+fn step_label(op: &Operation, variables: &[Option<Variable>], inputs: &[usize]) -> Option<String> {
+    let label = match op {
+        Operation::SendMessage => {
+            let bytes = resolve_message(variables, inputs[0]);
+            let ty = u16::from_be_bytes(
+                *bytes
+                    .first_chunk::<2>()
+                    .expect("encoded message has a 2-byte type prefix"),
+            );
+            return Some(format!("msg{ty}"));
+        }
+        Operation::SendOpenChannel => "oc",
+        Operation::SendFundingCreated => "fc",
+        Operation::SendChannelReady { .. } => "cr",
+        Operation::SendUpdateAddHtlc => "add",
+        Operation::SendShutdown => "sd",
+        Operation::RecvAcceptChannel => "AC",
+        Operation::RecvFundingSigned => "FS",
+        Operation::RecvChannelReady => "CR",
+        Operation::MineBlocks(_) => "mb",
+        Operation::BroadcastTransaction => "bt",
+        Operation::LoadAmount(_)
+        | Operation::LoadShortChannelId(_)
+        | Operation::LoadFeeratePerKw(_)
+        | Operation::LoadBlockHeight(_)
+        | Operation::LoadTimestamp(_)
+        | Operation::LoadForwardingFee(_)
+        | Operation::LoadU16(_)
+        | Operation::LoadU8(_)
+        | Operation::LoadBytes(_)
+        | Operation::LoadFeatures(_)
+        | Operation::LoadPrivateKey(_)
+        | Operation::LoadChannelId(_)
+        | Operation::LoadHtlcId(_)
+        | Operation::LoadPaymentField(_)
+        | Operation::LoadShutdownScript(_)
+        | Operation::LoadChannelType(_)
+        | Operation::LoadTargetPubkeyFromContext
+        | Operation::LoadChainHashFromContext
+        | Operation::LoadLocalNodeSecretFromContext
+        | Operation::DerivePoint
+        | Operation::ExtractAcceptChannel(_)
+        | Operation::CreateFundingTransaction
+        | Operation::DeriveTemporaryChannelIdV2
+        | Operation::DeriveChannelIdV2
+        | Operation::BuildOpenChannel
+        | Operation::BuildChannelAnnouncement
+        | Operation::BuildNodeAnnouncement { .. }
+        | Operation::BuildChannelUpdate
+        | Operation::BuildAnnouncementSignatures
+        | Operation::LookupShortChannelId => return None,
+    };
+    Some(label.to_string())
 }
 
 // -- Operation handlers --
