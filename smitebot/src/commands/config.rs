@@ -1,6 +1,6 @@
 //! Campaign configuration validation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use clap::Args;
@@ -35,6 +35,7 @@ struct ConfigReport {
     image: String,
     afl_env: HashMap<String, String>,
     afl_flags: Vec<String>,
+    guest_env: BTreeMap<String, String>,
     errors: Vec<String>,
     valid: bool,
 }
@@ -67,6 +68,7 @@ impl ConfigCommand {
                         image: config.image_tag(),
                         afl_env: config.afl_env.clone(),
                         afl_flags: config.afl_flags.clone(),
+                        guest_env: config.guest_env.clone(),
                         errors,
                         valid,
                     };
@@ -91,6 +93,9 @@ impl ConfigCommand {
                     }
                     for flag in &config.afl_flags {
                         println!("afl_flags:  {flag}");
+                    }
+                    for (key, val) in &config.guest_env {
+                        println!("guest_env:  {key}={val}");
                     }
                     for error in &errors {
                         eprintln!("error: {error}");
@@ -134,6 +139,7 @@ mod tests {
             image: "smite-lnd-encrypted_bytes".to_string(),
             afl_env: HashMap::from([("AFL_KEEP_TIMEOUTS".to_string(), "1".to_string())]),
             afl_flags: vec!["-t".to_string(), "1000+".to_string()],
+            guest_env: BTreeMap::from([("SMITE_STATE_FEEDBACK".to_string(), "1".to_string())]),
             errors: vec!["aflpp_path does not exist: /home/user/AFLplusplus".to_string()],
             valid: false,
         };

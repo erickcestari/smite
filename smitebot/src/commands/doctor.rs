@@ -422,6 +422,7 @@ mod tests {
             afl_flags: Vec::new(),
             tmux_session: None,
             nyx_log: false,
+            guest_env: std::collections::BTreeMap::new(),
         }
     }
 

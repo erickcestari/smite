@@ -1,5 +1,6 @@
 //! Small helpers shared across smitebot commands.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,6 +70,7 @@ pub fn setup_nyx(config: &CampaignConfig, image: &str) -> bool {
         .arg(&config.sharedir)
         .arg(image)
         .arg(&config.aflpp_path)
+        .env("NYX_GUEST_ENV", guest_env_script(&config.guest_env))
         .status()
     {
         Ok(status) => status,
@@ -85,6 +87,15 @@ pub fn setup_nyx(config: &CampaignConfig, image: &str) -> bool {
 
     log::info!("Nyx sharedir ready at {}", config.sharedir.display());
     true
+}
+
+/// Renders `guest_env` as the `export` lines `setup-nyx.sh` runs in the guest.
+fn guest_env_script(guest_env: &BTreeMap<String, String>) -> String {
+    guest_env
+        .iter()
+        .map(|(name, value)| format!("export {name}={}", shell_quote(value)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Pins the calling thread, and every process it later spawns, to `cpu`.
@@ -238,6 +249,19 @@ mod tests {
     #[test]
     fn shell_quote_escapes_embedded_quotes() {
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn guest_env_script_exports_quoted_values_in_name_order() {
+        let env = BTreeMap::from([
+            ("SMITE_STATE_TRACE".to_string(), "1".to_string()),
+            ("SMITE_STATE_FEEDBACK".to_string(), "it's".to_string()),
+        ]);
+        assert_eq!(
+            guest_env_script(&env),
+            "export SMITE_STATE_FEEDBACK='it'\\''s'\nexport SMITE_STATE_TRACE='1'"
+        );
+        assert_eq!(guest_env_script(&BTreeMap::new()), "");
     }
 
     #[test]

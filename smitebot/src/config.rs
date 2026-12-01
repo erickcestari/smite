@@ -1,6 +1,6 @@
 //! Campaign configuration file parsing and validation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,10 @@ pub struct CampaignConfig {
     /// Writes each runner's Nyx hprintf output to `<output_dir>/<id>/nyx.log`.
     #[serde(default)]
     pub nyx_log: bool,
+    /// Environment variables exported in the Nyx guest before the workload
+    /// starts, such as `SMITE_STATE_FEEDBACK = "1"`.
+    #[serde(default)]
+    pub guest_env: BTreeMap<String, String>,
 }
 
 /// Lightning Network implementation to target.
@@ -90,6 +94,16 @@ pub enum ConfigError {
     EmptyImage,
     #[error("invalid tmux_session: {0}")]
     InvalidTmuxSessionName(String),
+    #[error("invalid guest_env name {0:?}: must be a shell variable name")]
+    InvalidGuestEnvName(String),
+}
+
+fn is_shell_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Returns an error string if `smite-scenarios/src/bin/{target}_{scenario}.rs` does not exist
@@ -211,6 +225,10 @@ impl CampaignConfig {
         }
         if self.image.as_ref().is_some_and(String::is_empty) {
             return Err(ConfigError::EmptyImage);
+        }
+        // Names go into the guest's shell unquoted.
+        if let Some(name) = self.guest_env.keys().find(|name| !is_shell_name(name)) {
+            return Err(ConfigError::InvalidGuestEnvName(name.clone()));
         }
         if let Some(session) = &self.tmux_session {
             if session.is_empty() {
@@ -475,6 +493,29 @@ sharedir = "/tmp/smite-nyx"
 
         assert_eq!(config.afl_env.get("AFL_KEEP_TIMEOUTS").unwrap(), "1");
         assert_eq!(config.afl_flags, vec!["-t", "1000+"]);
+    }
+
+    #[test]
+    fn load_parses_guest_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = format!("{VALID_CONFIG}\n[guest_env]\nSMITE_STATE_FEEDBACK = \"1\"\n");
+        let path = write_config(dir.path(), &content);
+
+        let config = CampaignConfig::load(&path).unwrap();
+
+        assert_eq!(config.guest_env.get("SMITE_STATE_FEEDBACK").unwrap(), "1");
+    }
+
+    #[test]
+    fn load_rejects_guest_env_names_the_shell_would_misread() {
+        for name in ["", "1X", "A-B", "A B", "A;rm"] {
+            let dir = tempfile::tempdir().unwrap();
+            let content = format!("{VALID_CONFIG}\n[guest_env]\n\"{name}\" = \"1\"\n");
+            let path = write_config(dir.path(), &content);
+
+            let err = CampaignConfig::load(&path).unwrap_err();
+            assert!(matches!(err, ConfigError::InvalidGuestEnvName(_)), "{name}");
+        }
     }
 
     #[test]

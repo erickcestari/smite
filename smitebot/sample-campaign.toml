@@ -39,3 +39,9 @@ sharedir = "/tmp/smite-nyx"
 # Extra environment variables passed to AFL++ instances.
 # [afl_env]
 # AFL_KEEP_TIMEOUTS = "1"
+
+# Environment variables exported in the Nyx guest before the workload starts.
+# SMITE_STATE_TRACE logs each execution's protocol states (see nyx_log), and
+# SMITE_STATE_FEEDBACK adds protocol state transitions to the coverage map.
+# [guest_env]
+# SMITE_STATE_FEEDBACK = "1"
