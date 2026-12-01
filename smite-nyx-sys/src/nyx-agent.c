@@ -1,3 +1,5 @@
+#define _GNU_SOURCE // SHM_REMAP
+
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <inttypes.h>
@@ -35,8 +37,19 @@
 __attribute__((weak)) extern uint8_t *__afl_area_ptr;
 __attribute__((weak)) extern uint32_t __afl_map_size;
 
+// Feedback the scenario computes itself, such as protocol state transitions,
+// follows the shared memory segment on its own pages:
+//
+// [ ... TARGET MAP ... | ... SCENARIO MAP ... | pad | ... FEEDBACK MAP ... ]
+//
+// It stays out of the segment because LND requires the segment to match its
+// map size exactly.
+#define FEEDBACK_MAP_SIZE (1 << 16)
+#define NYX_PAGE_SIZE 4096
+
 static uint8_t *trace_buffer = NULL;
 static size_t trace_buffer_size = 0;
+static uint8_t *feedback_map = NULL;
 
 /** Initialize the nyx agent and return the maximum size for generated fuzz
  * inputs.
@@ -90,8 +103,15 @@ size_t nyx_init() {
   agent_config.coverage_bitmap_size = host_config.bitmap_size;
 #endif
 
+  size_t shm_size = agent_config.coverage_bitmap_size;
+  size_t feedback_offset =
+      (shm_size + NYX_PAGE_SIZE - 1) & ~(size_t)(NYX_PAGE_SIZE - 1);
+  agent_config.coverage_bitmap_size = feedback_offset + FEEDBACK_MAP_SIZE;
+  hprintf("[init] feedback map: %d bytes at offset %zu\n", FEEDBACK_MAP_SIZE,
+          feedback_offset);
+
   key_t key = ftok("/tmp", 'T'); // 'T' for trace
-  int shmid = shmget(key, agent_config.coverage_bitmap_size, IPC_CREAT | 0666);
+  int shmid = shmget(key, shm_size, IPC_CREAT | 0666);
   if (shmid == -1) {
     habort("Error: Failed to create shared memory segment for trace buffer");
   }
@@ -103,16 +123,26 @@ size_t nyx_init() {
   setenv("__AFL_SHM_ID", shmid_str, 1);
   char map_size_str[16];
   memset(map_size_str, 0, sizeof(map_size_str));
-  snprintf(map_size_str, sizeof(map_size_str), "%d",
-           agent_config.coverage_bitmap_size);
+  snprintf(map_size_str, sizeof(map_size_str), "%zu", shm_size);
   setenv("AFL_MAP_SIZE", map_size_str, 1);
 
-  trace_buffer = (uint8_t *)shmat(shmid, NULL, 0);
-  if (trace_buffer == (void *)-1) {
+  // Nyx reads the map as one buffer, so the segment is attached over the start
+  // of a mapping that also holds the feedback pages. MAP_SHARED keeps those
+  // pages from being copied on write once the scenario forks the targets,
+  // which would detach them from Nyx.
+  uint8_t *map =
+      mmap(NULL, agent_config.coverage_bitmap_size, PROT_READ | PROT_WRITE,
+           MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (map == MAP_FAILED) {
+    habort("Error: Failed to map the trace buffer");
+  }
+  trace_buffer = (uint8_t *)shmat(shmid, map, SHM_REMAP);
+  if (trace_buffer != map) {
     habort("Error: Failed to attach to shared memory segment for trace buffer");
   }
 
   trace_buffer_size = agent_config.coverage_bitmap_size;
+  feedback_map = trace_buffer + feedback_offset;
   memset(trace_buffer, 0, trace_buffer_size);
 
   agent_config.agent_magic = NYX_AGENT_MAGIC;
@@ -127,6 +157,13 @@ size_t nyx_init() {
   kAFL_hypercall(HYPERCALL_KAFL_SET_AGENT_CONFIG, (uintptr_t)&agent_config);
 
   return host_config.payload_buffer_size;
+}
+
+/** Return the feedback map and store its size in `size`, or NULL before
+ * nyx_init. The map is cleared before each test case. */
+uint8_t *nyx_feedback_map(size_t *size) {
+  *size = FEEDBACK_MAP_SIZE;
+  return feedback_map;
 }
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))

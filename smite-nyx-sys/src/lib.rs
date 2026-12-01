@@ -16,4 +16,5 @@ unsafe extern "C" {
     pub fn nyx_release();
     pub fn nyx_fail(message: *const c_char);
     pub fn nyx_println(message: *const c_char, size: usize);
+    pub fn nyx_feedback_map(size: *mut usize) -> *mut c_uchar;
 }
