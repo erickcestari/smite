@@ -2117,8 +2117,9 @@ fn state_trace_funding_flow() {
 fn state_trace_counts_htlcs() {
     let mut b = ProgramBuilder::new();
     let funded = fund_channel(&mut b);
-    send_update_add_htlc(&mut b, funded.channel_id, &sample_update_add_htlc());
-    send_update_add_htlc(&mut b, funded.channel_id, &sample_update_add_htlc());
+    for _ in 0..3 {
+        send_update_add_htlc(&mut b, funded.channel_id, &sample_update_add_htlc());
+    }
     let unknown = b.append(Operation::LoadChannelId([0x7a; 32]), &[]);
     send_update_add_htlc(&mut b, unknown, &sample_update_add_htlc());
 
@@ -2127,8 +2128,8 @@ fn state_trace_counts_htlcs() {
 
     let trace = fx.take_trace_steps();
     assert_eq!(
-        trace[trace.len() - 3..],
-        steps(&["add=sh1", "add=sh2", "add=sh2"])
+        trace[trace.len() - 4..],
+        steps(&["add=sh1", "add=sh2", "add=sh2", "add=sh2"])
     );
 }
 

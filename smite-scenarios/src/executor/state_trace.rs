@@ -20,7 +20,8 @@
 //! - `x`: we sent a signature the peer must reject
 //! - `p`: funding mined before `funding_created`
 //! - `d`: `shutdown` sent
-//! - `h<n>`: `n` HTLCs we added, not yet committed
+//! - `h<n>`: HTLCs we added, not yet committed, rounded down to a power of
+//!   two or to BOLT 2's limit of 483, so each extra HTLC is not a new state
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -34,7 +35,7 @@ use smite::pending_channel::PendingChannel;
 use super::ExecuteError;
 
 /// Format version, bumped whenever the meaning of a token changes.
-const VERSION: &str = "v1";
+const VERSION: &str = "v2";
 
 /// Longest line [`emit`] sends. QEMU-Nyx silently truncates an hprintf to the
 /// 2686 bytes left in its 4 KiB aux buffer.
@@ -42,6 +43,9 @@ const MAX_LINE_LEN: usize = 2048;
 
 /// Room reserved in each line for the `<chunk>/<chunks>` field.
 const CHUNK_INDEX_LEN: usize = 24;
+
+/// BOLT 2's upper bound on `max_accepted_htlcs`.
+const MAX_ACCEPTED_HTLCS: usize = 483;
 
 /// The executor state an abstract state is computed from.
 pub struct StateView<'a> {
@@ -179,9 +183,20 @@ impl StateTrace {
             .filter(|update| matches!(update, CommitmentUpdate::AddHtlc(_)))
             .count();
         if htlcs > 0 {
-            write!(token, "h{htlcs}").expect("writing to a String cannot fail");
+            write!(token, "h{}", round_htlcs(htlcs)).expect("writing to a String cannot fail");
         }
         token
+    }
+}
+
+/// Rounds a positive HTLC count down to a power of two, or to
+/// [`MAX_ACCEPTED_HTLCS`] at and past the limit.
+fn round_htlcs(n: usize) -> usize {
+    assert!(n > 0, "no HTLC token for zero HTLCs");
+    if n >= MAX_ACCEPTED_HTLCS {
+        MAX_ACCEPTED_HTLCS
+    } else {
+        1 << n.ilog2()
     }
 }
 
@@ -225,5 +240,16 @@ pub fn emit(lines: &[String]) {
     }
     for line in lines {
         log::info!(target: "state_trace", "{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_htlcs;
+
+    #[test]
+    fn round_htlcs_keeps_the_bolt_limit_apart() {
+        let counts = [1, 2, 3, 4, 7, 8, 482, 483, 500];
+        assert_eq!(counts.map(round_htlcs), [1, 2, 2, 4, 4, 8, 256, 483, 483]);
     }
 }

@@ -18,7 +18,8 @@ import re
 import sys
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-LINE = re.compile(r"smite-state v1 (\S+) (\d+)/(\d+) (\S+) ?(.*)$")
+# v2 only rounds HTLC counts, so v1 lines parse the same.
+LINE = re.compile(r"smite-state v[12] (\S+) (\d+)/(\d+) (\S+) ?(.*)$")
 HTLCS = re.compile(r"h(\d+)$")
 QUEUE_TIME = re.compile(r"time:(\d+)")
 
@@ -32,7 +33,7 @@ def parse_log(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         for raw in f:
             text = ANSI.sub("", raw).rstrip("\n")
-            start = text.find("smite-state v1 ")
+            start = text.find("smite-state v")
             if start < 0:
                 continue
             m = LINE.match(text[start:])
@@ -54,16 +55,6 @@ def parse_log(path):
             ordinal += 1
 
 
-def bucket(n):
-    """Buckets an HTLC count by powers of two, keeping BOLT 2's 483 limit apart."""
-    if n >= 483:
-        return "483+"
-    if n <= 1:
-        return str(n)
-    low = 1 << (n.bit_length() - 1)
-    return f"{low}-{2 * low - 1}"
-
-
 def tokens(state):
     return [] if state == "-" else state.split(",")
 
@@ -77,15 +68,10 @@ def without_htlcs(token):
     return HTLCS.sub("", token)
 
 
-def bucketed(token):
-    return HTLCS.sub(lambda m: "h" + bucket(int(m.group(1))), token)
-
-
 GRANULARITIES = {
     "phase-set": lambda ts: ",".join(sorted({phase(t) for t in ts})),
     "phase": lambda ts: ",".join(sorted(phase(t) for t in ts)),
     "phase+flags": lambda ts: ",".join(sorted(without_htlcs(t) for t in ts)),
-    "full-bucketed": lambda ts: ",".join(sorted(bucketed(t) for t in ts)),
     "full": lambda ts: ",".join(ts),
 }
 

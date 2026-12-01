@@ -287,7 +287,7 @@ pub fn trace_steps(lines: &[String]) -> Vec<String> {
     let mut payload = String::new();
     for (i, line) in lines.iter().enumerate() {
         let fields: Vec<&str> = line.splitn(6, ' ').collect();
-        assert_eq!(fields[..2], ["smite-state", "v1"]);
+        assert_eq!(fields[..2], ["smite-state", "v2"]);
         assert_eq!(fields[3], format!("{}/{}", i + 1, lines.len()));
         payload.push_str(fields[5]);
     }
