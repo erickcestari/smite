@@ -12,7 +12,7 @@ use smite::violation::Violation;
 use smite_ir::Program;
 
 use super::{PingOutcome, SnapshotSetup, is_known_parked_error, ping_pong_checked};
-use crate::executor::{ExecuteError, Executor, state_trace};
+use crate::executor::{ExecuteError, Executor, state_feedback, state_trace};
 use crate::targets::Target;
 
 /// Scenario that executes IR programs against a target over an encrypted
@@ -30,6 +30,11 @@ pub struct IrScenario<T: Target, S: SnapshotSetup<T>> {
     /// stall the target's shutdown.
     executor: Executor<NoiseConnection, BitcoinCli, T::Rpc>,
     target: T,
+    /// Logs each execution's protocol states, set by `SMITE_STATE_TRACE`.
+    log_states: bool,
+    /// Adds protocol state transitions to the coverage map, set by
+    /// `SMITE_STATE_FEEDBACK`.
+    state_feedback: bool,
     // S is only used for static dispatch on S::setup(), not stored.
     _phantom: PhantomData<S>,
 }
@@ -40,12 +45,16 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
         let (conn, context) = S::setup(&target)?;
         let bitcoin_cli = target.bitcoin_cli().clone();
         let mut executor = Executor::new(conn, bitcoin_cli, target.rpc(), context);
-        if std::env::var_os("SMITE_STATE_TRACE").is_some() {
+        let log_states = std::env::var_os("SMITE_STATE_TRACE").is_some();
+        let state_feedback = std::env::var_os("SMITE_STATE_FEEDBACK").is_some();
+        if log_states || state_feedback {
             executor.enable_state_trace();
         }
         Ok(Self {
             executor,
             target,
+            log_states,
+            state_feedback,
             _phantom: PhantomData,
         })
     }
@@ -69,9 +78,14 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
         let (result, check) = self.check(&executed, start);
 
         if let Some(trace) = self.executor.take_state_trace() {
-            let input_hash = sha256::Hash::hash(input).to_string();
-            let outcome = format!("{},{check}", state_trace::outcome(&executed));
-            state_trace::emit(&trace.render(&input_hash[..16], &outcome));
+            if self.state_feedback {
+                state_feedback::record(&trace);
+            }
+            if self.log_states {
+                let input_hash = sha256::Hash::hash(input).to_string();
+                let outcome = format!("{},{check}", state_trace::outcome(&executed));
+                state_trace::emit(&trace.render(&input_hash[..16], &outcome));
+            }
         }
 
         result

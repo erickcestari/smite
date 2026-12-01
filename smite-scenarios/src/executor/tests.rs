@@ -2111,6 +2111,60 @@ fn state_trace_funding_flow() {
     );
 }
 
+#[test]
+fn state_trace_transitions_start_with_no_channels() {
+    let (fx, _) = recv_channel_ready_fixture();
+    let mut fx = fx.with_state_trace();
+    fx.run(&recv_channel_ready_program(6));
+
+    let trace = fx.take_state_trace().expect("tracing is enabled");
+    let transitions: Vec<_> = trace.transitions().collect();
+    assert_eq!(transitions[..2], [("-", "oc", "o"), ("o", "AC", "a")]);
+    assert_eq!(transitions.last(), Some(&("sm", "CR", "srm")));
+}
+
+// A transition sets one byte however often it repeats, so only new transitions
+// look new to AFL++.
+#[test]
+fn state_feedback_sets_one_byte_per_distinct_transition() {
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    send_update_add_htlc(&mut b, funded.channel_id, &sample_update_add_htlc());
+    let unknown = b.append(Operation::LoadChannelId([0x7a; 32]), &[]);
+    for _ in 0..2 {
+        send_update_add_htlc(&mut b, unknown, &sample_update_add_htlc());
+    }
+    let mut fx = recv_funding_signed_fixture().with_state_trace();
+    fx.run(&b.build());
+    let trace = fx.take_state_trace().expect("tracing is enabled");
+
+    let mut map = vec![0; 1 << 16];
+    state_feedback::mark(&mut map, &trace);
+
+    let distinct: HashSet<_> = trace.transitions().collect();
+    assert!(
+        distinct.len() < trace.transitions().count(),
+        "a transition repeats"
+    );
+    assert!(map.iter().all(|&b| b <= 1));
+    assert_eq!(
+        map.iter().map(|&b| usize::from(b)).sum::<usize>(),
+        distinct.len()
+    );
+}
+
+#[test]
+fn state_feedback_wraps_into_a_small_map() {
+    let (fx, _) = recv_channel_ready_fixture();
+    let mut fx = fx.with_state_trace();
+    fx.run(&recv_channel_ready_program(6));
+    let trace = fx.take_state_trace().expect("tracing is enabled");
+
+    let mut map = [0; 1];
+    state_feedback::mark(&mut map, &trace);
+    assert_eq!(map, [1]);
+}
+
 // HTLCs we add count on a tracked channel, while ones on an unknown channel
 // leave the state unchanged.
 #[test]

@@ -1,5 +1,5 @@
 //! Abstract protocol state of an execution, recorded after each step so a
-//! campaign's distinct states can be counted on the host.
+//! campaign's distinct states can be counted on the host or used as feedback.
 //!
 //! An execution renders as one line, split into chunks that each fit a Nyx
 //! hprintf:
@@ -83,6 +83,14 @@ impl StateTrace {
         if state != last {
             self.steps.push(("end".to_string(), state));
         }
+    }
+
+    /// Yields each step as `(previous state, op, state)`, starting from `-`.
+    pub fn transitions(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        let previous = std::iter::once("-").chain(self.steps.iter().map(|(_, s)| s.as_str()));
+        previous
+            .zip(&self.steps)
+            .map(|(prev, (op, state))| (prev, op.as_str(), state.as_str()))
     }
 
     /// Renders the trace as lines of at most [`MAX_LINE_LEN`] bytes.

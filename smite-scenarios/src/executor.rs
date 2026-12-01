@@ -33,6 +33,7 @@ use state_trace::{StateTrace, StateView};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+pub mod state_feedback;
 pub mod state_trace;
 
 /// The timeout used when receiving messages from the target. We will wait this
