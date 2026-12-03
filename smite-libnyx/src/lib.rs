@@ -1,8 +1,8 @@
 //! Runtime bindings to AFL++'s `libnyx.so`.
 //!
-//! smitebot links nothing against libnyx at build time: the library lives in
-//! the user's AFL++ tree (`aflpp_path/libnyx.so`) and is resolved at runtime
-//! with `dlopen`, mirroring how `afl-fuzz` itself loads it (see
+//! Nothing links against libnyx at build time (it is GPL-2.0-only): the
+//! library lives in the user's AFL++ tree (`aflpp_path/libnyx.so`) and is
+//! resolved at runtime with `dlopen`, mirroring how `afl-fuzz` loads it (see
 //! `src/afl-forkserver.c` in `AFLplusplus`). Only the handful of host-side
 //! entry points needed to boot a Nyx VM and drive single executions are bound;
 //! the full C API is documented in `nyx_mode/libnyx/libnyx/libnyx.h`.
@@ -407,17 +407,13 @@ impl NyxVm<'_> {
     /// input.
     #[must_use]
     pub fn crash_report(&self) -> Option<String> {
-        const AUX_STRING_CAPACITY: usize = 4096;
-        let mut buf = vec![0u8; AUX_STRING_CAPACITY];
+        const AUX_STRING_CAPACITY: u32 = 4096;
+        let mut buf = vec![0u8; AUX_STRING_CAPACITY as usize];
         // SAFETY: `buf` is a live allocation of exactly the length passed.
         let len = unsafe {
-            (self.lib.get_aux_string)(
-                self.process,
-                buf.as_mut_ptr(),
-                u32::try_from(buf.len()).expect("capacity fits in u32"),
-            )
-        } as usize;
-        buf.truncate(len.min(AUX_STRING_CAPACITY));
+            (self.lib.get_aux_string)(self.process, buf.as_mut_ptr(), AUX_STRING_CAPACITY)
+        };
+        buf.truncate(len.min(AUX_STRING_CAPACITY) as usize);
         let report = String::from_utf8_lossy(&buf).trim_end().to_string();
         if report.is_empty() {
             return None;
@@ -469,6 +465,20 @@ impl NyxVm<'_> {
     #[must_use]
     pub fn bitmap_size(&self) -> usize {
         self.bitmap_size
+    }
+
+    /// The live coverage bitmap, [`Self::bitmap_size`] bytes long. QEMU-Nyx
+    /// maps it once at boot, so the pointer stays valid until the VM is dropped.
+    #[must_use]
+    pub fn bitmap_ptr(&self) -> *mut u8 {
+        // SAFETY: `process` is a live handle.
+        unsafe { (self.lib.get_bitmap_buffer)(self.process) }
+    }
+
+    /// Size of the input buffer the VM was booted with, length prefix included.
+    #[must_use]
+    pub fn input_buffer_size(&self) -> u32 {
+        self.input_buffer_size
     }
 
     /// Copies the current coverage bitmap into `dst`.

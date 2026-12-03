@@ -3,7 +3,6 @@
 mod commands;
 mod config;
 mod latency_stats;
-mod libnyx;
 mod state;
 mod tmux;
 mod utils;

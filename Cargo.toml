@@ -5,6 +5,8 @@ members = [
   "smitebot",
   "smite-ir",
   "smite-ir-mutator",
+  "smite-libafl",
+  "smite-libnyx",
   "smite-nyx-sys",
   "smite-scenarios",
 ]

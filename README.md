@@ -116,7 +116,9 @@ smite/              # Core Rust library (runners, scenarios, noise protocol, BOL
 smitebot/           # Automation CLI for fuzzing campaign orchestration
 smite-ir/           # IR types, generators, and mutators for structured fuzzing programs
 smite-ir-mutator/   # AFL++ custom mutator cdylib for IR programs
-smite-nyx-sys/      # Nyx FFI bindings
+smite-libafl/       # Experimental LibAFL fuzzer (drop-in for afl-fuzz -X)
+smite-libnyx/       # Host-side bindings to AFL++'s libnyx.so (loaded at runtime)
+smite-nyx-sys/      # Nyx guest agent FFI bindings
 smite-scenarios/    # Scenario implementations and target binaries
 workloads/
   lnd/              # LND fuzzing workload (Dockerfile, init script)

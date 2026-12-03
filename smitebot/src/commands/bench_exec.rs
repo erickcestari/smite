@@ -17,11 +17,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::Args;
+use smite_libnyx::{Libnyx, NyxReturn, PAYLOAD_HEADER_SIZE};
 
 use crate::commands::build::{BuildInputs, run_build};
 use crate::config::CampaignConfig;
 use crate::latency_stats::{LatencyStats, avg_duration, mean_stddev};
-use crate::libnyx::{Libnyx, NyxReturn, PAYLOAD_HEADER_SIZE};
 use crate::utils::{afl_bin_dir, pin_to_cpu, setup_nyx};
 
 /// Default number of timed executions when `--iterations` is not given.

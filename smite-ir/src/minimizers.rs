@@ -14,10 +14,12 @@
 
 mod cse;
 mod dead_code;
+mod trim;
 mod truncator;
 
 pub use cse::CommonSubexpressionEliminator;
 pub use dead_code::DeadCodeEliminator;
+pub use trim::TrimSession;
 pub use truncator::Truncator;
 
 use super::Program;

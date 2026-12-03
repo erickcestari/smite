@@ -4,7 +4,9 @@ Smite Fuzzing Campaign Orchestrator
 
 This script automates the execution of parallel fuzzing trials across multiple targets
 for rigorous A/B coverage evaluation. It queues jobs, maps cores to trials for strict
-CPU isolation via `taskset`, and launches `afl-fuzz` against Nyx sharedirs.
+CPU isolation via `taskset`, and launches `afl-fuzz` or `smite-libafl` against Nyx
+sharedirs. Each config label picks its engine (`label:smite_dir[:engine]`, default
+`aflpp`); `smite-libafl` writes AFL++-format stats, so both are evaluated alike.
 
 `smitebot` is used for one-time setup steps (`smitebot build` to build Docker workload
 images, and `smitebot doctor` to validate the host). Similar to `smitebot start`, this
@@ -40,7 +42,7 @@ Generated Directory Structure:
 Usage:
     python smite-orchestrator.py \
     --out-dir OUT_DIR \
-    --configs LABEL:SMITE_DIR[,LABEL:SMITE_DIR...] \
+    --configs LABEL:SMITE_DIR[:ENGINE][,LABEL:SMITE_DIR[:ENGINE]...] \
     --scenario SCENARIO \
     --targets TARGET[,TARGET...] \
     --cores CORE[,CORE...] \
@@ -72,6 +74,16 @@ Examples:
         --timeout 3600 \
         --afl-dir ~/AFLplusplus \
         --seed-dir ./my_seeds
+
+    # AFL++ vs LibAFL on the same smite tree (12 trials, one per core, 24 hours)
+    python smite-orchestrator.py \
+        --out-dir ./eval-results \
+        --configs aflpp:~/smite:aflpp,libafl:~/smite:libafl \
+        --scenario ir \
+        --targets ldk \
+        --cores 0,1,2,3,4,5,6,7,8,9,10,11 \
+        --trials 6 \
+        --afl-dir ~/AFLplusplus
 
     # Targeted re-run of specific failed trials (preserves all other data)
     python smite-orchestrator.py \
@@ -145,6 +157,7 @@ class TrialConfig:
     scenario: str
     out_dir: Path
     smite_dir: Path
+    engine: str
     afl_dir: Path
     timeout: int
     exec_timeout: int
@@ -177,17 +190,55 @@ class TrialConfig:
 
     @property
     def log_path(self) -> Path:
-        """Raw afl-fuzz stdout/stderr for this trial."""
+        """Raw fuzzer stdout/stderr for this trial."""
         return self.trial_dir / "afl-fuzz.log"
 
     @property
     def stats_file(self) -> Path:
-        """AFL++ fuzzer_stats file for the default runner, polled by wait_for_boot() and monitor()."""
+        """fuzzer_stats of the default runner (both engines), polled by wait_for_boot() and monitor()."""
         return self.afl_out_dir / "default" / "fuzzer_stats"
 
     @property
     def ir_mutator_path(self) -> Path:
         return self.smite_dir / "target" / "release" / "libsmite_ir_mutator.so"
+
+    @property
+    def abort_marker(self) -> str:
+        """Log line each engine prints on a fatal error."""
+        return "[smite-libafl] FATAL" if self.engine == "libafl" else "PROGRAM ABORT"
+
+    def build_cmd(self) -> list[str]:
+        return (
+            self.build_libafl_cmd() if self.engine == "libafl" else self.build_afl_cmd()
+        )
+
+    def build_env(self) -> dict:
+        return os.environ.copy() if self.engine == "libafl" else self.build_afl_env()
+
+    def build_libafl_cmd(self) -> list[str]:
+        """smite-libafl with the same inputs, timeouts and output layout as afl-fuzz."""
+        return [
+            "taskset",
+            "-c",
+            str(self.core),
+            str(self.smite_dir / "target" / "release" / "smite-libafl"),
+            "-i",
+            str(self.seed_dir),
+            "-o",
+            str(self.afl_out_dir),
+            "-V",
+            str(self.timeout),
+            "-t",
+            str(self.exec_timeout),
+            "--hang-timeout",
+            str(self.hang_timeout),
+            "-m",
+            "ir" if self.scenario.startswith("ir") else "havoc",
+            "--libnyx",
+            str(self.afl_dir / "libnyx.so"),
+            "--",
+            str(self.sharedir),
+        ]
 
     def build_afl_cmd(self) -> list[str]:
         """The exact afl-fuzz invocation for a standalone runner."""
@@ -310,6 +361,12 @@ class CampaignState:
         with self.lock:
             if task_name not in self.failed_trials:
                 self.failed_trials.append(task_name)
+
+    def record_assignment(self, cfg: "TrialConfig"):
+        """Append which core ran which trial, to check engine/core balance later."""
+        with self.lock:
+            with open(cfg.out_dir / "assignments.txt", "a") as f:
+                f.write(f"{cfg.task_name} engine={cfg.engine} core={cfg.core}\n")
 
     def register_pid(self, pid: int):
         """Track a live fuzzer PID so SIGINT can kill it even mid-trial."""
@@ -498,6 +555,7 @@ class EnvironmentManager:
         """Check the required execution files so a missing one fails fast instead of mid-campaign."""
         required = {
             "afl-fuzz binary": afl_dir / "afl-fuzz",
+            "libnyx.so": afl_dir / "libnyx.so",
         }
         for label, smite_dir in smite_dirs.items():
             required[f"setup-nyx.sh ({label})"] = smite_dir / "scripts" / "setup-nyx.sh"
@@ -513,14 +571,19 @@ class EnvironmentManager:
     def build_docker_images(
         targets: list[str], scenario: str, smite_dirs: dict, console: Console
     ):
-        """Build every distinct (label, target) Docker image up front."""
+        """Build each target image once per distinct smite dir, then tag it per label.
+
+        Labels sharing a smite dir (e.g. one per engine) get the very same image, so
+        a rebuild cannot change the target's instrumentation between them."""
         console.print("[bold cyan]Pre-building isolated Docker images…[/]")
+        labels_by_dir = collections.defaultdict(list)
         for label, smite_dir in smite_dirs.items():
+            labels_by_dir[smite_dir].append(label)
+
+        for smite_dir, dir_labels in labels_by_dir.items():
             for tgt in targets:
                 default_tag = f"smite-{tgt}-{scenario}"
-                isolated_tag = f"smite-{label}-{tgt}-{scenario}"
-
-                console.print(f"\n[bold]Building {isolated_tag} from {smite_dir}[/]")
+                console.print(f"\n[bold]Building {default_tag} from {smite_dir}[/]")
                 if (
                     subprocess.run(
                         [
@@ -536,29 +599,37 @@ class EnvironmentManager:
                     ).returncode
                     != 0
                 ):
-                    sys.exit(f"[bold red]BUILD FAILED for {isolated_tag}[/]")
+                    sys.exit(f"[bold red]BUILD FAILED for {default_tag}[/]")
 
-                # Tag it so the next worktree's build doesn't overwrite it
-                subprocess.run(["docker", "tag", default_tag, isolated_tag], check=True)
+                # Tag it so the next smite dir's build doesn't overwrite it
+                for label in dir_labels:
+                    isolated_tag = f"smite-{label}-{tgt}-{scenario}"
+                    subprocess.run(
+                        ["docker", "tag", default_tag, isolated_tag], check=True
+                    )
 
     @staticmethod
-    def build_ir_mutator(smite_dirs: dict, console: Console):
-        """Builds the smite-ir-mutator shared library in release mode once, up front,
-        if the scenario needs it (similar to how `smitebot start` does it)."""
+    def build_engines(
+        smite_dirs: dict, engines: dict, scenario: str, console: Console
+    ):
+        """Build, once per label and up front, what each engine loads from the smite
+        dir: smite-libafl, or the IR custom mutator for afl-fuzz on IR scenarios."""
         for label, smite_dir in smite_dirs.items():
-            console.print(
-                f"[bold cyan]Building smite-ir-mutator (release) for '{label}'...[/]"
-            )
+            if engines[label] == "libafl":
+                package = "smite-libafl"
+            elif scenario.startswith("ir"):
+                package = "smite-ir-mutator"
+            else:
+                continue
+            console.print(f"[bold cyan]Building {package} (release) for '{label}'...[/]")
             if (
                 subprocess.run(
-                    ["cargo", "build", "--release", "-p", "smite-ir-mutator"],
+                    ["cargo", "build", "--release", "-p", package],
                     cwd=smite_dir,
                 ).returncode
                 != 0
             ):
-                sys.exit(
-                    f"[bold red]cargo build for smite-ir-mutator FAILED in {smite_dir}[/]"
-                )
+                sys.exit(f"[bold red]cargo build for {package} FAILED in {smite_dir}[/]")
 
 
 # ────────────────────────────  TRIAL RUNNER  ────────────────────────────
@@ -635,12 +706,12 @@ class TrialRunner:
             )
 
     def spawn(self) -> bool:
-        """Launch `afl-fuzz` directly, pinned to this trial's core via taskset."""
+        """Launch the fuzzer directly, pinned to this trial's core via taskset."""
         self.start_time = time.time()
         self.state.update_worker(
             self.cfg.core,
             task=self.cfg.task_name,
-            status="Spawning AFL++...",
+            status="Spawning fuzzer...",
             color="yellow",
             start_time=self.start_time,
             is_active=True,
@@ -651,8 +722,9 @@ class TrialRunner:
         self.state.update_summary(self.cfg.label, "in_progress", 1)
         self._started = True
 
-        cmd = self.cfg.build_afl_cmd()
-        env = self.cfg.build_afl_env()
+        cmd = self.cfg.build_cmd()
+        env = self.cfg.build_env()
+        self.state.record_assignment(self.cfg)
 
         self.log_file = open(self.cfg.log_path, "w")
         self.process = subprocess.Popen(
@@ -677,12 +749,12 @@ class TrialRunner:
             ret = self.process.poll()
             if ret is not None:
                 self._abort(
-                    f"AFL++ EXITED DURING BOOT (code {ret}) — see {self.cfg.log_path.name}"
+                    f"FUZZER EXITED DURING BOOT (code {ret}) — see {self.cfg.log_path.name}"
                 )
                 return False
 
             if self._log_has_abort():
-                self._abort(f"AFL++ PROGRAM ABORT — see {self.cfg.log_path.name}")
+                self._abort(f"FUZZER ABORT — see {self.cfg.log_path.name}")
                 return False
 
             if self.cfg.stats_file.exists():
@@ -694,10 +766,12 @@ class TrialRunner:
         return False
 
     def _log_has_abort(self) -> bool:
-        """Fast-path failure detection: AFL++ prints PROGRAM ABORT well before
-        crashing out, so we don't have to wait for poll() to notice the exit."""
+        """Fast-path failure detection: both engines print an abort marker well
+        before exiting, so we don't have to wait for poll() to notice the exit."""
         try:
-            return "PROGRAM ABORT" in self.cfg.log_path.read_text(errors="replace")
+            return self.cfg.abort_marker in self.cfg.log_path.read_text(
+                errors="replace"
+            )
         except FileNotFoundError:
             return False
 
@@ -741,7 +815,7 @@ class TrialRunner:
         ret = self.process.poll()
         if ret is not None and ret != 0 and not self.state.shutdown.is_set():
             self._abort(
-                f"AFL++ CRASHED MID-TRIAL (code {ret}) — see {self.cfg.log_path.name}"
+                f"FUZZER CRASHED MID-TRIAL (code {ret}) — see {self.cfg.log_path.name}"
             )
 
     def cleanup(self):
@@ -814,7 +888,14 @@ class TrialRunner:
 # ────────────────────────────  ENTRY POINT  ────────────────────────────
 
 
-def worker_thread(core: int, work: Queue, args, state: CampaignState, smite_dirs: dict):
+def worker_thread(
+    core: int,
+    work: Queue,
+    args,
+    state: CampaignState,
+    smite_dirs: dict,
+    engines: dict,
+):
     """Per-core worker loop: pull trials off the shared queue until it's empty or
     shutdown is requested, running each one to completion via TrialRunner.run().
     """
@@ -841,6 +922,7 @@ def worker_thread(core: int, work: Queue, args, state: CampaignState, smite_dirs
             scenario=args.scenario,
             out_dir=args.out_dir,
             smite_dir=smite_dirs[label],
+            engine=engines[label],
             afl_dir=args.afl_dir,
             timeout=args.timeout,
             exec_timeout=args.exec_timeout,
@@ -905,7 +987,11 @@ def parse_args():
         description="Smite Fuzzing Coverage Campaign Orchestrator"
     )
     p.add_argument("--out-dir", required=True, type=Path)
-    p.add_argument("--configs", required=True, help="'label:smite_dir,label:smite_dir'")
+    p.add_argument(
+        "--configs",
+        required=True,
+        help="'label:smite_dir[:engine],...' with engine aflpp (default) or libafl",
+    )
     p.add_argument("--scenario", required=True, help="e.g. ir")
     p.add_argument("--targets", required=True, help="e.g. cln,lnd")
     p.add_argument("--cores", required=True, help="e.g. 0,1,2,3")
@@ -946,15 +1032,18 @@ def main():
 
     ensure_seed_dir(args, console)
 
-    labels, smite_dirs = [], {}
-    try:
-        for item in args.configs.split(","):
-            l, d = item.split(":")
-            l = l.strip()
-            labels.append(l)
-            smite_dirs[l] = Path(d.strip()).expanduser().resolve()
-    except ValueError:
-        sys.exit("ERROR: --configs must use 'label:smite_dir' format")
+    labels, smite_dirs, engines = [], {}, {}
+    for item in args.configs.split(","):
+        parts = [p.strip() for p in item.split(":")]
+        if len(parts) not in (2, 3):
+            sys.exit("ERROR: --configs must use 'label:smite_dir[:engine]' format")
+        l, d = parts[0], parts[1]
+        engine = parts[2] if len(parts) == 3 else "aflpp"
+        if engine not in ("aflpp", "libafl"):
+            sys.exit(f"ERROR: unknown engine '{engine}' (expected aflpp or libafl)")
+        labels.append(l)
+        smite_dirs[l] = Path(d).expanduser().resolve()
+        engines[l] = engine
 
     save_commit_metadata(args.out_dir, smite_dirs, console)
 
@@ -966,8 +1055,7 @@ def main():
 
     EnvironmentManager.build_docker_images(targets, args.scenario, smite_dirs, console)
 
-    if args.scenario.startswith("ir"):
-        EnvironmentManager.build_ir_mutator(smite_dirs, console)
+    EnvironmentManager.build_engines(smite_dirs, engines, args.scenario, console)
 
     state = CampaignState(labels, cores)
 
@@ -1001,15 +1089,25 @@ def main():
         trial_range = list(range(1, args.trials + 1))
         display_trials = args.trials
 
-    # Enqueue every (label, target, trial_num) combination up front; workers pull
-    # from this shared queue rather than being statically assigned ranges.
-    work = Queue()
-    for label in labels:
-        for tgt in targets:
-            for i in trial_range:
-                work.put((label, tgt, i))
-                state.summary[label]["total"] += 1
-    state.total = sum(s["total"] for s in state.summary.values())
+    # Interleave labels so neighbouring cores (and so each CCD or core type) run a
+    # mix of configs. If every trial fits on its own core, pin trial k to cores[k];
+    # otherwise workers pull from one shared queue.
+    jobs = [
+        (label, tgt, i) for tgt in targets for i in trial_range for label in labels
+    ]
+    for label, _, _ in jobs:
+        state.summary[label]["total"] += 1
+    state.total = len(jobs)
+    queues = {}
+    if len(jobs) <= len(cores):
+        for core, job in zip(cores, jobs):
+            queues[core] = Queue()
+            queues[core].put(job)
+    else:
+        shared = Queue()
+        for job in jobs:
+            shared.put(job)
+        queues = {core: shared for core in cores}
 
     print_campaign_summary(
         console=console,
@@ -1023,9 +1121,11 @@ def main():
 
     threads = [
         threading.Thread(
-            target=worker_thread, args=(c, work, args, state, smite_dirs), daemon=True
+            target=worker_thread,
+            args=(c, queues[c], args, state, smite_dirs, engines),
+            daemon=True,
         )
-        for c in cores
+        for c in queues
     ]
 
     with Live(

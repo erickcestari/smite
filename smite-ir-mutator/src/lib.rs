@@ -36,18 +36,11 @@
 use std::os::raw::{c_char, c_uint, c_void};
 use std::slice;
 
+use rand::SeedableRng;
 use rand::rngs::SmallRng;
-use rand::{RngExt, SeedableRng};
 
-use smite_ir::generators::AnyGenerator;
-use smite_ir::minimizers::{
-    CommonSubexpressionEliminator, DeadCodeEliminator, MinimizeSession, Minimizer, Truncator,
-};
-use smite_ir::mutators::{
-    GeneratorInsertionMutator, InputSwapMutator, InstructionDeleteMutator,
-    InstructionReorderMutator, OperationParamMutator,
-};
-use smite_ir::{Generator, Mutator, Program, ProgramBuilder};
+use smite_ir::minimizers::{MinimizeSession, TrimSession};
+use smite_ir::strategy::{self, Step};
 
 /// Mutator state owned by AFL++ across calls. Allocated by [`afl_custom_init`],
 /// destroyed by [`afl_custom_deinit`].
@@ -56,14 +49,14 @@ struct MutatorState {
     /// Reusable buffer for serialized mutated programs. The pointer to its
     /// contents is what we hand back to AFL++ when it requests an input.
     out_buf: Vec<u8>,
-    /// Active truncation session and the final cleanup candidate awaiting AFL++ feedback.
+    /// Active trim session awaiting AFL++ feedback.
     trim: Option<TrimSession>,
     /// Reusable null-terminated description string returned by
     /// [`afl_custom_describe`].
     description: Vec<u8>,
-    /// Sequence of actions taken in the last [`afl_custom_fuzz`] call, used by
+    /// Steps taken in the last [`afl_custom_fuzz`] call, used by
     /// [`afl_custom_describe`] to name queue entries.
-    last_sequence: Vec<&'static str>,
+    last_steps: Vec<Step>,
 }
 
 impl MutatorState {
@@ -73,80 +66,23 @@ impl MutatorState {
             out_buf: Vec::new(),
             trim: None,
             description: Vec::new(),
-            last_sequence: vec!["init"],
-        }
-    }
-
-    /// Generates a fresh program from scratch by delegating to one of the
-    /// registered generators, picked by weight.
-    fn generate_fresh(&mut self) -> Program {
-        let mut builder = ProgramBuilder::new();
-        AnyGenerator::choose(&mut self.rng).generate(&mut builder, &mut self.rng);
-        self.last_sequence.clear();
-        self.last_sequence.push("fresh");
-        builder.build()
-    }
-
-    /// Applies a random number of stacked mutations to `program`. The stack
-    /// count is a power of two in `[1, 16]` to give a mix of small tweaks and
-    /// larger leaps per execution, similar in spirit to AFL++'s havoc stage.
-    /// Records the ordered list of mutator names in `last_sequence`.
-    fn mutate_stacked(&mut self, program: &mut Program) {
-        self.last_sequence.clear();
-        // Power-of-two stack count: 1, 2, 4, 8, or 16 mutations.
-        let stack = 1u32 << self.rng.random_range(0..=4);
-        for _ in 0..stack {
-            // Uniform pick between the available mutators.
-            let name = match self.rng.random_range(0..5) {
-                0 => {
-                    OperationParamMutator.mutate(program, &mut self.rng);
-                    "op-param"
-                }
-                1 => {
-                    InputSwapMutator.mutate(program, &mut self.rng);
-                    "input-swap"
-                }
-                2 => {
-                    InstructionDeleteMutator.mutate(program, &mut self.rng);
-                    "instr-delete"
-                }
-                3 => {
-                    InstructionReorderMutator.mutate(program, &mut self.rng);
-                    "instr-reorder"
-                }
-                4 => {
-                    let mutator =
-                        GeneratorInsertionMutator::new(AnyGenerator::choose(&mut self.rng));
-                    mutator.mutate(program, &mut self.rng);
-                    "gen-insert"
-                }
-                _ => unreachable!("random_range() bound out of sync with match arms"),
-            };
-            self.last_sequence.push(name);
-        }
-    }
-
-    /// Postcard-encodes `program` into `self.out_buf`, reusing the existing
-    /// allocation. Returns `true` if the encoded length fits within `max_size`.
-    fn serialize(&mut self, program: &Program, max_size: usize) -> bool {
-        let mut buf = std::mem::take(&mut self.out_buf);
-        buf.clear();
-        match postcard::to_extend(program, buf) {
-            Ok(buf) => {
-                self.out_buf = buf;
-                self.out_buf.len() <= max_size
-            }
-            Err(_) => false,
+            last_steps: Vec::new(),
         }
     }
 }
 
-/// Tracks the truncation phase followed by one DCE/CSE cleanup attempt.
-struct TrimSession {
-    /// Engine-independent prefix search, driven by AFL++ coverage feedback.
-    truncator: Truncator,
-    /// Final cleanup candidate, populated only after truncation finishes.
-    cleanup: Option<Program>,
+/// Borrows `len` bytes at `buf`, tolerating a null `buf` when `len == 0`.
+///
+/// # Safety
+///
+/// If `len` is nonzero, `buf` must point to `len` readable bytes that outlive
+/// the returned slice.
+unsafe fn input_slice<'a>(buf: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(buf, len) }
+    }
 }
 
 // -- AFL++ custom mutator ABI -------------------------------------------------
@@ -213,13 +149,8 @@ pub unsafe extern "C" fn afl_custom_deinit(data: *mut c_void) {
     drop(unsafe { Box::from_raw(data.cast::<MutatorState>()) });
 }
 
-/// Generates one mutated input from the seed at `buf`.
-///
-/// If `buf_size == 0` or postcard decoding fails, falls back to generating a
-/// fresh program. Otherwise applies a stack of mutations (see
-/// [`MutatorState::mutate_stacked`]) to the decoded program; with 5%
-/// probability of regenerating from scratch anyway to avoid getting stuck on a
-/// single seed.
+/// Generates one mutated input from the seed at `buf` with
+/// [`strategy::next_program`].
 ///
 /// `*out_buf` is always set to a valid, non-null pointer before returning (even
 /// on failure, where we return 0 and point at our empty buffer). The buffer at
@@ -243,22 +174,9 @@ pub unsafe extern "C" fn afl_custom_fuzz(
     max_size: usize,
 ) -> usize {
     let state = unsafe { &mut *data.cast::<MutatorState>() };
-
-    let generate_fresh = buf_size == 0 || state.rng.random_range(0..20) == 0;
-    let program = if generate_fresh {
-        state.generate_fresh()
-    } else {
-        let input = unsafe { slice::from_raw_parts(buf, buf_size) };
-        match postcard::from_bytes::<Program>(input) {
-            Ok(mut p) => {
-                state.mutate_stacked(&mut p);
-                p
-            }
-            Err(_) => state.generate_fresh(),
-        }
-    };
-
-    let len = if state.serialize(&program, max_size) {
+    let input = unsafe { input_slice(buf, buf_size) };
+    let program = strategy::next_program(input, &mut state.rng, &mut state.last_steps);
+    let len = if strategy::encode_bounded(&program, &mut state.out_buf, max_size) {
         state.out_buf.len()
     } else {
         0
@@ -267,7 +185,7 @@ pub unsafe extern "C" fn afl_custom_fuzz(
     len
 }
 
-/// Starts a trim session for a corpus entry. Truncation runs first, then
+/// Starts a [`TrimSession`] for a corpus entry. Truncation runs first, then
 /// the dead-code and common-subexpression passes get one cleanup attempt.
 ///
 /// AFL drives the trim loop with `while (stage_cur < stage_max)`, where
@@ -291,26 +209,8 @@ pub unsafe extern "C" fn afl_custom_init_trim(
     buf_size: usize,
 ) -> i32 {
     let state = unsafe { &mut *data.cast::<MutatorState>() };
-    state.trim = None;
-
-    if buf_size == 0 {
-        return 0;
-    }
-
-    let input = unsafe { slice::from_raw_parts(buf, buf_size) };
-    let Ok(program) = postcard::from_bytes::<Program>(input) else {
-        return 0;
-    };
-    if program.instructions.is_empty() {
-        return 0;
-    }
-
-    state.trim = Some(TrimSession {
-        truncator: Truncator::new(program),
-        cleanup: None,
-    });
-    state.out_buf.resize(buf_size - 1, 0);
-    1
+    state.trim = TrimSession::from_bytes(unsafe { input_slice(buf, buf_size) });
+    i32::from(state.trim.is_some())
 }
 
 /// Encodes the current candidate and hands it back to AFL++.
@@ -319,9 +219,9 @@ pub unsafe extern "C" fn afl_custom_init_trim(
 /// and remains valid until the next call into this library. It is always
 /// non-null, including when the returned length is zero.
 ///
-/// Returns 0 if there is no candidate or encoding failed. AFL++ treats a
-/// zero-length result as a rejected attempt and advances through
-/// [`afl_custom_post_trim`], which controls termination.
+/// Returns 0 if there is no candidate or it does not encode smaller than the
+/// input. AFL++ treats a zero-length result as a rejected attempt and advances
+/// through [`afl_custom_post_trim`], which controls termination.
 ///
 /// # Safety
 ///
@@ -330,22 +230,16 @@ pub unsafe extern "C" fn afl_custom_init_trim(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afl_custom_trim(data: *mut c_void, out_buf: *mut *const u8) -> usize {
     let state = unsafe { &mut *data.cast::<MutatorState>() };
-    let candidate = state
+    let encoded = state
         .trim
         .as_ref()
-        .and_then(|trim| trim.truncator.candidate().or(trim.cleanup.as_ref()));
-    let len = candidate.map_or(0, |program| {
-        postcard::to_slice(program, &mut state.out_buf).map_or(0, |bytes| bytes.len())
-    });
+        .is_some_and(|trim| trim.encode_candidate(&mut state.out_buf));
     unsafe { *out_buf = state.out_buf.as_ptr() };
-    len
+    if encoded { state.out_buf.len() } else { 0 }
 }
 
-/// Passes AFL++'s coverage result to the minimization session. Rejected
-/// prefixes leave the last accepted program intact.
-///
-/// When truncation finishes, stages one DCE/CSE candidate from the last
-/// accepted prefix. AFL++ also checks that candidate before retaining it.
+/// Passes AFL++'s coverage result to the trim session. Rejected candidates
+/// leave the last accepted program intact.
 ///
 /// AFL assigns this return value to `stage_cur` and continues while
 /// `stage_cur < stage_max`. Returns `0` for another attempt, or `1` to end
@@ -357,41 +251,37 @@ pub unsafe extern "C" fn afl_custom_trim(data: *mut c_void, out_buf: *mut *const
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afl_custom_post_trim(data: *mut c_void, success: u8) -> i32 {
     let state = unsafe { &mut *data.cast::<MutatorState>() };
-    let Some(mut trim) = state.trim.take() else {
+    let Some(trim) = state.trim.as_mut() else {
         return 1;
     };
-    let Some(candidate) = trim.truncator.candidate() else {
-        // The cleanup attempt has finished. AFL++ owns the accepted output.
+    let Some(candidate) = trim.candidate() else {
+        state.trim = None;
         return 1;
     };
 
     log::debug!(
         target: "smite_ir_mutator::trim",
-        "prefix_len={} accepted={}",
+        "cleanup={} len={} accepted={}",
+        trim.is_cleanup(),
         candidate.instructions.len(),
         success != 0,
     );
-    trim.truncator.feedback(success != 0);
-    if trim.truncator.candidate().is_some() {
-        state.trim = Some(trim);
-        return 0;
+    trim.feedback(success != 0);
+    match trim.candidate() {
+        Some(cleanup) if trim.is_cleanup() => {
+            log::debug!(
+                target: "smite_ir_mutator::trim",
+                "--- before ---\n{}--- after ---\n{cleanup}---",
+                trim.program(),
+            );
+            0
+        }
+        Some(_) => 0,
+        None => {
+            state.trim = None;
+            1
+        }
     }
-
-    let mut cleanup = trim.truncator.program().clone();
-    let dce_changed = DeadCodeEliminator.minimize(&mut cleanup);
-    let cse_changed = CommonSubexpressionEliminator.minimize(&mut cleanup);
-    if !dce_changed && !cse_changed {
-        return 1;
-    }
-
-    log::debug!(
-        target: "smite_ir_mutator::trim",
-        "dce={dce_changed} cse={cse_changed}\n--- before ---\n{}--- after ---\n{cleanup}---",
-        trim.truncator.program(),
-    );
-    trim.cleanup = Some(cleanup);
-    state.trim = Some(trim);
-    0
 }
 
 /// Marker symbol that tells AFL++ not to populate `add_buf` for
@@ -425,11 +315,14 @@ pub unsafe extern "C" fn afl_custom_describe(
     let state = unsafe { &mut *data.cast::<MutatorState>() };
     state.description.clear();
     state.description.extend_from_slice(b"smite-ir:");
-    for (i, name) in state.last_sequence.iter().enumerate() {
+    if state.last_steps.is_empty() {
+        state.description.extend_from_slice(b"init");
+    }
+    for (i, step) in state.last_steps.iter().enumerate() {
         if i > 0 {
             state.description.push(b',');
         }
-        state.description.extend_from_slice(name.as_bytes());
+        state.description.extend_from_slice(step.name().as_bytes());
     }
     // Leave room for the trailing null terminator.
     if state.description.len() > max_description_len {
@@ -441,8 +334,9 @@ pub unsafe extern "C" fn afl_custom_describe(
 
 #[cfg(test)]
 mod tests {
-    use smite_ir::Operation;
     use smite_ir::generators::OpenChannelGenerator;
+    use smite_ir::minimizers::{DeadCodeEliminator, Minimizer};
+    use smite_ir::{Generator, Operation, Program, ProgramBuilder};
     use std::ffi::CStr;
     use std::ptr;
 

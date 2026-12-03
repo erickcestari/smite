@@ -172,12 +172,13 @@ def parse_plot_data(filepath):
     return relative_times_hrs, coverage
 
 
-def parse_fuzzer_stats(filepath):
-    """Extracts execs_per_sec from fuzzer_stats."""
+def parse_fuzzer_stats(filepath, key="execs_per_sec"):
+    """Extracts a numeric field (default execs_per_sec) from fuzzer_stats."""
     with open(filepath, "r") as f:
         for line in f:
-            if "execs_per_sec" in line:
-                return float(line.split(":")[1].strip())
+            name, _, value = line.partition(":")
+            if name.strip() == key:
+                return float(value.strip())
     return 0.0
 
 
@@ -367,6 +368,8 @@ def write_evaluation_report(
         "Union Cov. (Exp.)",
         "Execs/s (Baseline)",
         "Execs/s (Exp.)",
+        "Crashes (Baseline)",
+        "Crashes (Exp.)",
     ]
     df_results_view = df_results[view_cols]
 
@@ -418,7 +421,11 @@ def write_evaluation_report(
         )
         f.write(
             "- **`Execs/s`**: A large drop in B without a coverage gain means the new feature "
-            "is too expensive.\n\n"
+            "is too expensive.\n"
+        )
+        f.write(
+            "- **`Crashes`**: Median `saved_crashes` per trial (crashes with new crash "
+            "coverage). Descriptive only; check the crash logs before comparing.\n\n"
         )
 
         f.write("### Reading the Results\n\n")
@@ -495,7 +502,13 @@ def process_data(
 
         # Parse all data and find dynamic max and min times
         for config in [config_a, config_b]:
-            target_data[config] = {"final_cov": [], "auc": [], "execs": [], "union": 0}
+            target_data[config] = {
+                "final_cov": [],
+                "auc": [],
+                "execs": [],
+                "crashes": [],
+                "union": 0,
+            }
 
             for path in data_paths[config][target]:
                 times, covs = parse_plot_data(os.path.join(path, "plot_data"))
@@ -504,9 +517,11 @@ def process_data(
                     global_max_hrs = max(global_max_hrs, trial_end)
                     global_min_hrs = min(global_min_hrs, trial_end)
 
-                execs = parse_fuzzer_stats(os.path.join(path, "fuzzer_stats"))
-
-                target_data[config]["execs"].append(execs)
+                stats_path = os.path.join(path, "fuzzer_stats")
+                target_data[config]["execs"].append(parse_fuzzer_stats(stats_path))
+                target_data[config]["crashes"].append(
+                    parse_fuzzer_stats(stats_path, "saved_crashes")
+                )
                 raw_time_series[config].append((times, covs))
 
             target_data[config]["union"] = calculate_union_coverage(
@@ -590,6 +605,8 @@ def process_data(
                 "Union Cov. (Exp.)": target_data[config_b]["union"],
                 "Execs/s (Baseline)": np.median(target_data[config_a]["execs"]),
                 "Execs/s (Exp.)": np.median(target_data[config_b]["execs"]),
+                "Crashes (Baseline)": np.median(target_data[config_a]["crashes"]),
+                "Crashes (Exp.)": np.median(target_data[config_b]["crashes"]),
             }
         )
 

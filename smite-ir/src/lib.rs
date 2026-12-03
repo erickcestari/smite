@@ -10,6 +10,7 @@
 //! - [`minimizers`] - Shrink a program while preserving interesting behaviour.
 //! - [`operation`] - Operations that load, compute, build or act.
 //! - [`program`] - Ordered list of instructions.
+//! - [`strategy`] - Mutation policy shared by the AFL++ and `LibAFL` front ends.
 //! - [`variable`] - Typed runtime values and lightweight type tags.
 
 pub mod builder;
@@ -19,6 +20,7 @@ pub mod minimizers;
 pub mod mutators;
 pub mod operation;
 pub mod program;
+pub mod strategy;
 pub mod variable;
 
 pub use builder::ProgramBuilder;
